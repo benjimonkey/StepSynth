@@ -10,4 +10,4 @@ juce_add_plugin(StepSeq PRODUCT_NAME "StepSeq 303" COMPANY_NAME "StepSeq"
 juce_generate_juce_header(StepSeq)
 target_sources(StepSeq PRIVATE Plugin.cpp)
 target_compile_definitions(StepSeq PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0)
-target_link_libraries(StepSeq PRIVATE juce::juce_audio_utils juce::juce_dsp PUBLIC juce::juce_recommended_config_flags)
+target_link_libraries(StepSeq PRIVATE juce::juce_audio_utils juce::juce_dsp PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_lto_flags)
