@@ -30,3 +30,8 @@ Pitch (0 V = C2) and Gate; Accent and Filter. Assumes full scale = 10 V, so cali
 ## Samples
 "Load sample" takes WAV, AIFF or FLAC (first 30 s, left channel), loops it and treats it as recorded at C2.
 The project stores the file path, not the audio, so keep the file where it is.
+
+## Version 3
+Either oscillator can be Wavetable or AFM (phase modulation of the chosen table). Each table has 32 frames; WT pos
+picks one, modulated by ADSR, mod ENV, LFO and step CV. A loaded file whose length is a multiple of 2048 samples
+(Serum-style) is read as a wavetable; other files play as samples, with WT pos moving the start point.
