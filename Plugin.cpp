@@ -88,7 +88,7 @@ static APVTS::ParameterLayout layout() {
     auto I = [&](String id, String n, int lo, int hi, int d) { l.add(std::make_unique<AudioParameterInt>(ParameterID{id,1}, n, lo, hi, d)); };
     auto B = [&](String id, String n, bool d) { l.add(std::make_unique<AudioParameterBool>(ParameterID{id,1}, n, d)); };
     auto C = [&](String id, String n, StringArray c, int d) { l.add(std::make_unique<AudioParameterChoice>(ParameterID{id,1}, n, c, d)); };
-    B("on","Seq on",false); B("mute","Mute synth",false); B("wrap","Keep octave",true); B("ext","MIDI out",true);
+    B("on","Seq on",true); B("follow","DAW sync",true); B("mute","Mute synth",false); B("wrap","Keep octave",true); B("ext","MIDI out",true);
     C("rate","Step rate",{"1/16","1/8","1/4","1/2","1","1/16T","1/8T","1/4T","1/2T"},0);
     C("route","Route",{"Osc A","Both","Osc B"},1);
     I("len","Steps",1,32,16); I("cc","Filter CC",0,119,74);
@@ -102,7 +102,7 @@ static APVTS::ParameterLayout layout() {
         C(o+"mode",p+"mode",{"Wavetable","AFM"}, o=="a" ? 1 : 0); F(o+"fm",p+"FM depth",0,4,1); F(o+"ratio",p+"FM ratio",0.5f,8,2);
         F(o+"wt",p+"WT pos",0,1,0); F(o+"wtA",p+"ADSR>WT",-1,1,0); F(o+"wtE",p+"ENV>WT",-1,1,0.5f);
         F(o+"wtL",p+"LFO>WT",0,1,0); F(o+"lfo",p+"LFO Hz",0.05f,20,2,0.4f); F(o+"wtC",p+"CV>WT",-1,1,0);
-        B(o+"sync",p+"sync",false); C(o+"div",p+"LFO div",{"4/1","2/1","1/1","1/2","1/4","1/8","1/16","1/32"},4);
+        B(o+"sync",p+"sync",false); B(o+"sub",p+"sub osc",false); C(o+"div",p+"LFO div",{"4/1","2/1","1/1","1/2","1/4","1/8","1/16","1/32"},4);
         F(o+"start",p+"start",0,1,0); F(o+"end",p+"end",0,1,1); F(o+"pitch",p+"pitch",-24,24,0); I(o+"uni",p+"unison",1,7,1); F(o+"det",p+"detune",0,50,12);
         I(o+"oct",p+"octave",-3,3,0); C(o+"type",p+"filter",{"LP6","LP12","HP6","HP12","BP","Comb"},1);
         F(o+"cut",p+"cutoff",30,16000,600,0.3f); F(o+"res",p+"reso",0.5f,12,3); F(o+"lvl",p+"level",0,1,0.6f);
@@ -125,6 +125,7 @@ struct Osc {
     float wt = 0, up[64] {}, down[64] {};
     int fp = 0, ui = 0;
     bool fresh = true;
+    double subPhase = 0;
     float z1 = 0, g1 = 0, delay = 100, delayAim = 100;
     std::array<float, 16384> comb {};
     int cp = 0;
@@ -143,8 +144,8 @@ public:
     Proc() : AudioProcessor(BusesProperties().withOutput("Main", AudioChannelSet::stereo(), true)
         .withOutput("CV Pitch-Gate", AudioChannelSet::stereo(), false)
         .withOutput("CV Accent-Filter", AudioChannelSet::stereo(), false)) {
-        const char* on_[] { "A", "D", "R", "S", "aF", "aX", "cut", "det", "div", "eA", "eD", "eF", "eX", "end", "fm", "lfo", "lvl", "mode", "oct", "pitch", "ratio", "res", "start", "sync", "type", "uni", "wave", "wt", "wtA", "wtC", "wtE", "wtL" };
-        const char* gn_[] { "cc", "cdep", "cmix", "crate", "cvf", "dfb", "dmix", "drive", "dtime", "ext", "len", "lim", "mute", "on", "rate", "route", "tempo", "wrap", "glide" };
+        const char* on_[] { "A", "D", "R", "S", "aF", "aX", "cut", "det", "div", "eA", "eD", "eF", "eX", "end", "fm", "lfo", "lvl", "mode", "oct", "pitch", "ratio", "res", "start", "sync", "type", "uni", "wave", "wt", "wtA", "wtC", "wtE", "wtL", "sub" };
+        const char* gn_[] { "cc", "cdep", "cmix", "crate", "cvf", "dfb", "dmix", "drive", "dtime", "ext", "len", "lim", "mute", "on", "rate", "route", "tempo", "wrap", "glide", "follow" };
         for (int i = 0; i < oCount; ++i) for (int k = 0; k < 2; ++k) op[k][i] = s.getRawParameterValue(String(k ? "b" : "a") + on_[i]);
         for (int i = 0; i < gCount; ++i) gp[i] = s.getRawParameterValue(gn_[i]);
         double sum = 0;   // 63-tap low-pass used on both sides of the 2x distortion
@@ -235,7 +236,7 @@ public:
             glide = slide ? 1.0 - std::exp(-1.0 / (0.001 * G(g_glide) * sr)) : 1.0;
             accent = acc; gate = true;
             if (!slide) for (int k = 0; k < 2; ++k) {
-                if ((int)Q(k, o_wave) == 14) for (auto& ph : osc[k].phase) ph = 0;
+                if ((int)Q(k, o_wave) == 14) { for (auto& ph : osc[k].phase) ph = 0; osc[k].subPhase = 0; }
                 osc[k].amp.noteOn(); osc[k].env.noteOn(); }
             if (sent != note) {
                 int old = sent;
@@ -247,18 +248,19 @@ public:
         };
         auto it = midi.begin();
         for (int i = 0; i < N; ++i) {
+            const bool active = G(g_on) > 0.5f && (G(g_follow) < 0.5f || host);
             while (it != midi.end() && (*it).samplePosition <= i) {
                 auto m = (*it).getMessage(); ++it;
                 if (!m.isNoteOnOrOff()) continue;
                 int n = m.getNoteNumber(); held[n] = m.isNoteOn();
                 if (rec && m.isNoteOn()) { record(n); on(n, false, false, i); }
-                else if (!rec && G(g_on) < 0.5f) { if (m.isNoteOn()) on(n, false, m.getVelocity() > 100, i); else if (n == live) off(i); }
+                else if (!rec && !active) { if (m.isNoteOn()) on(n, false, m.getVelocity() > 100, i); else if (n == live) off(i); }
                 if (m.isNoteOn()) live = n; else if (rec && n == live) off(i);
                 if (!rec) for (int j = 0; j < 128; ++j) if (held[j]) { key = j % 12; break; }
             }
             if (rec && rest.exchange(false)) record(-1);
-            const bool run = !rec && G(g_on) > 0.5f;
-            if (!run) { if (wasRunning) off(i); wasRunning = false; last = -1000000; free = 0; playing = -1; }
+            const bool run = !rec && active;
+            if (!run) { if (wasRunning) off(i); wasRunning = false; slidePending = false; last = -1000000; free = 0; playing = -1; }
             else {
                 wasRunning = true;
                 double pos = host ? ppq + i*inc : free;
@@ -353,6 +355,13 @@ private:
                     v += y0 + (fr - f0) * (y1 - y0);
                 }
                 v /= std::sqrt((float)voices);
+                if (Q(k, o_sub) > 0.5f) {
+                    o.subPhase = std::fmod(o.subPhase + inc * 0.5, span);
+                    double ph = o.subPhase + (one ? o.wt * span : 0.0); ph -= std::floor(ph / span) * span;
+                    const double at = (from + ph) / smp->cycles * size; const int a = (int)at % size, b = (a + 1) % size;
+                    const float r = (float)(at - std::floor(at)), y0 = lo[a] + r * (lo[b] - lo[a]), y1 = hi[a] + r * (hi[b] - hi[a]);
+                    v = (v + y0 + (fr - f0) * (y1 - y0)) * 0.75f;
+                }
             }
             if (tick) {
                 double mod = 5 * (o.a * Q(k, o_aF) + o.e * Q(k, o_eF)) + cv / 5 * G(g_cvf) + (accent ? 1.5 * o.e : 0);
@@ -422,8 +431,8 @@ private:
     std::vector<float> dl[2];
     int cw = 0, dw = 0;
     double chPhase = 0, beat = -1, beatInc = 0;
-    enum { o_A, o_D, o_R, o_S, o_aF, o_aX, o_cut, o_det, o_div, o_eA, o_eD, o_eF, o_eX, o_end, o_fm, o_lfo, o_lvl, o_mode, o_oct, o_pitch, o_ratio, o_res, o_start, o_sync, o_type, o_uni, o_wave, o_wt, o_wtA, o_wtC, o_wtE, o_wtL, oCount };
-    enum { g_cc, g_cdep, g_cmix, g_crate, g_cvf, g_dfb, g_dmix, g_drive, g_dtime, g_ext, g_len, g_lim, g_mute, g_on, g_rate, g_route, g_tempo, g_wrap, g_glide, gCount };
+    enum { o_A, o_D, o_R, o_S, o_aF, o_aX, o_cut, o_det, o_div, o_eA, o_eD, o_eF, o_eX, o_end, o_fm, o_lfo, o_lvl, o_mode, o_oct, o_pitch, o_ratio, o_res, o_start, o_sync, o_type, o_uni, o_wave, o_wt, o_wtA, o_wtC, o_wtE, o_wtL, o_sub, oCount };
+    enum { g_cc, g_cdep, g_cmix, g_crate, g_cvf, g_dfb, g_dmix, g_drive, g_dtime, g_ext, g_len, g_lim, g_mute, g_on, g_rate, g_route, g_tempo, g_wrap, g_glide, g_follow, gCount };
     std::atomic<float>* op[2][oCount] {};
     std::atomic<float>* gp[gCount] {};
     float Q(int k, int i) const { return op[k][i]->load(std::memory_order_relaxed); }
@@ -550,7 +559,7 @@ public:
         rec.onClick = [this] { if (p.rec) p.rec = false; else { p.set("on", 0); p.recPos = 0; p.rest = false; p.rec = true; } };
         rest.onClick = [this] { if (p.rec) p.rest = true; };
         int x = 182;
-        for (String id : {"on","mute","wrap","ext"}) { add(id, {x, 42, 78, 34}); x += 80; }
+        for (String id : {"on","follow","mute","wrap","ext"}) { add(id, {x, 42, 62, 34}); x += 64; }
         x = 504;
         for (String id : {"route","rate","len","tempo","cc","cvf","glide"}) { add(id, {x, 24, 80, 78}, p.s.getParameter(id)->getName(20)); x += 80; }
         for (int i = 0; i < 32; ++i) {
@@ -561,7 +570,9 @@ public:
         for (int k = 0; k < 2; ++k) {
             const String o = k ? "b" : "a"; const int y = 362 + k * 200;
             add(o+"mode", {30, y+22, 194, 26}); add(o+"wave", {30, y+48, 194, 26});
-            place(k ? loadB : loadA, {30, y+75, 194, 22});
+            place(k ? loadB : loadA, {30, y+75, 118, 22});
+            add(o+"sub", {151, y+74, 73, 24});
+            static_cast<TextButton*>(items.getLast())->setButtonText("SUB OSC");
             place(wave[k], {30, y+100, 194, 90});
             const StringArray rows[] { {"oct","type","cut","res","lvl","uni","det","fm","ratio","start"},
                 {"A","D","S","R","eA","eD","aF","aX","eF","end"}, {"eX","wt","wtA","wtE","wtC","wtL","lfo","sync","div","pitch"} };

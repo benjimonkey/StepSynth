@@ -14,7 +14,7 @@ Local build: `cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -
 - STEP REC, then play as many notes as "Steps" (default 16). REST enters a rest. Playback starts itself.
 - The lowest held key transposes (sequence is read as being in C). "Keep octave" on: Bb3 + D = C3, off: C4.
 - Note fields: drag, or double-click and type (C2, A#2, rest). C4 = middle C.
-- Follows the DAW transport; runs on "Free BPM" when stopped.
+- "DAW sync" on: starts and stops with the DAW. Off: free-runs at "Free BPM" when the DAW is stopped.
 
 ## Serum / external synths (Ableton)
 On Serum's MIDI track set "MIDI From" to the StepSeq track, choose StepSeq 303 below it, Monitor = In.
