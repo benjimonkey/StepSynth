@@ -92,7 +92,7 @@ static APVTS::ParameterLayout layout() {
     C("rate","Step rate",{"1/16","1/8","1/4","1/2","1","1/16T","1/8T","1/4T","1/2T"},0);
     C("route","Route",{"Osc A","Both","Osc B"},1);
     I("len","Steps",1,32,16); I("cc","Filter CC",0,119,74);
-    F("tempo","Free BPM",40,240,120); F("cvf","CV>Filter",0,4,1); F("drive","Distortion",0,1,0); F("lim","Output",0,1,0.8f);
+    F("tempo","Free BPM",40,240,120); F("cvf","CV>Filter",0,4,1); F("glide","Slide amt",2,250,25,0.5f); F("drive","Distortion",0,1,0); F("lim","Output",0,1,0.8f);
     F("crate","Chorus rate",0.05f,5,0.8f,0.5f); F("cdep","Chorus depth",0,1,0.5f); F("cmix","Chorus mix",0,1,0);
     C("dtime","Delay time",{"1/16","1/8","1/8D","1/4","1/4D","1/2"},2); F("dfb","Delay feedback",0,0.9f,0.35f); F("dmix","Delay mix",0,1,0);
     
@@ -104,7 +104,7 @@ static APVTS::ParameterLayout layout() {
         F(o+"wtL",p+"LFO>WT",0,1,0); F(o+"lfo",p+"LFO Hz",0.05f,20,2,0.4f); F(o+"wtC",p+"CV>WT",-1,1,0);
         B(o+"sync",p+"sync",false); C(o+"div",p+"LFO div",{"4/1","2/1","1/1","1/2","1/4","1/8","1/16","1/32"},4);
         F(o+"start",p+"start",0,1,0); F(o+"end",p+"end",0,1,1); F(o+"pitch",p+"pitch",-24,24,0); I(o+"uni",p+"unison",1,7,1); F(o+"det",p+"detune",0,50,12);
-        I(o+"oct",p+"octave",-3,3,0); C(o+"type",p+"filter",{"LP","HP","BP"},0);
+        I(o+"oct",p+"octave",-3,3,0); C(o+"type",p+"filter",{"LP6","LP12","HP6","HP12","BP","Comb"},1);
         F(o+"cut",p+"cutoff",30,16000,600,0.3f); F(o+"res",p+"reso",0.5f,12,3); F(o+"lvl",p+"level",0,1,0.6f);
         F(o+"A",p+"A",0.001f,2,0.003f,0.3f); F(o+"D",p+"D",0.005f,3,0.3f,0.3f); F(o+"S",p+"S",0,1,0.6f); F(o+"R",p+"R",0.005f,3,0.05f,0.3f);
         F(o+"eA",p+"env A",0.001f,2,0.002f,0.3f); F(o+"eD",p+"env D",0.005f,3,0.2f,0.3f);
@@ -125,6 +125,9 @@ struct Osc {
     float wt = 0, up[64] {}, down[64] {};
     int fp = 0, ui = 0;
     bool fresh = true;
+    float z1 = 0, g1 = 0, delay = 100, delayAim = 100;
+    std::array<float, 16384> comb {};
+    int cp = 0;
     double tune = 1, ratio[7] { 1, 1, 1, 1, 1, 1, 1 };
     ADSR amp, env;
     dsp::StateVariableTPTFilter<float> filter;
@@ -141,7 +144,7 @@ public:
         .withOutput("CV Pitch-Gate", AudioChannelSet::stereo(), false)
         .withOutput("CV Accent-Filter", AudioChannelSet::stereo(), false)) {
         const char* on_[] { "A", "D", "R", "S", "aF", "aX", "cut", "det", "div", "eA", "eD", "eF", "eX", "end", "fm", "lfo", "lvl", "mode", "oct", "pitch", "ratio", "res", "start", "sync", "type", "uni", "wave", "wt", "wtA", "wtC", "wtE", "wtL" };
-        const char* gn_[] { "cc", "cdep", "cmix", "crate", "cvf", "dfb", "dmix", "drive", "dtime", "ext", "len", "lim", "mute", "on", "rate", "route", "tempo", "wrap" };
+        const char* gn_[] { "cc", "cdep", "cmix", "crate", "cvf", "dfb", "dmix", "drive", "dtime", "ext", "len", "lim", "mute", "on", "rate", "route", "tempo", "wrap", "glide" };
         for (int i = 0; i < oCount; ++i) for (int k = 0; k < 2; ++k) op[k][i] = s.getRawParameterValue(String(k ? "b" : "a") + on_[i]);
         for (int i = 0; i < gCount; ++i) gp[i] = s.getRawParameterValue(gn_[i]);
         double sum = 0;   // 63-tap low-pass used on both sides of the 2x distortion
@@ -216,8 +219,8 @@ public:
             o.amp.setParameters({Q(k, o_A), Q(k, o_D), Q(k, o_S), Q(k, o_R)});
             o.env.setParameters({Q(k, o_eA), Q(k, o_eD), 0.0f, Q(k, o_eD)});
             int t = (int)Q(k, o_type);
-            o.filter.setType(t == 0 ? dsp::StateVariableTPTFilterType::lowpass : t == 1 ? dsp::StateVariableTPTFilterType::highpass
-                                                                             : dsp::StateVariableTPTFilterType::bandpass);
+            o.filter.setType(t == 3 ? dsp::StateVariableTPTFilterType::highpass : t == 4 ? dsp::StateVariableTPTFilterType::bandpass
+                                                                              : dsp::StateVariableTPTFilterType::lowpass);
             o.filter.setResonance(Q(k, o_res));
         }
         auto send = [&](MidiMessage m, int i) { if (ext) out.addEvent(m, jmin(i, N-1)); };
@@ -229,7 +232,7 @@ public:
         };
         auto on = [&](int note, bool slide, bool acc, int i) {
             target = MidiMessage::getMidiNoteInHertz(note);
-            glide = slide ? 1.0 - std::exp(-1.0 / (0.025 * sr)) : 1.0;
+            glide = slide ? 1.0 - std::exp(-1.0 / (0.001 * G(g_glide) * sr)) : 1.0;
             accent = acc; gate = true;
             if (!slide) for (int k = 0; k < 2; ++k) {
                 if ((int)Q(k, o_wave) == 14) for (auto& ph : osc[k].phase) ph = 0;
@@ -271,6 +274,7 @@ public:
                     else {
                         n = G(g_wrap) > 0.5f ? n - n % 12 + (n % 12 + key) % 12 : n + key;
                         bool slide = slidePending && gate;
+                        send(MidiMessage::controllerEvent(1, 5, roundToInt(G(g_glide) / 250 * 127)), i);
                         send(MidiMessage::controllerEvent(1, 65, slide ? 127 : 0), i);
                         on(jlimit(0, 127, n), slide, P("a"+id) > 0.5f, i);
                     }
@@ -314,6 +318,7 @@ private:
             auto& o = osc[k];
             o.a = o.amp.getNextSample(); o.e = o.env.getNextSample();
             if (!(route == 1 || route == k * 2) || !o.amp.isActive()) { o.fresh = true; continue; }   // idle: skip all the work
+            if (o.fresh) { o.comb.fill(0); o.z1 = 0; }
             const bool tick = (i & 15) == 0 || o.fresh; o.fresh = false;
             if (tick) {
                 o.tune = std::pow(2.0, (int)Q(k, o_oct) + Q(k, o_pitch) / 12.0);
@@ -351,14 +356,28 @@ private:
             }
             if (tick) {
                 double mod = 5 * (o.a * Q(k, o_aF) + o.e * Q(k, o_eF)) + cv / 5 * G(g_cvf) + (accent ? 1.5 * o.e : 0);
-                o.filter.setCutoffFrequency((float)jlimit(20.0, sr * 0.45, Q(k, o_cut) * std::pow(2.0, mod)));
+                const float hz = (float)jlimit(20.0, sr * 0.45, Q(k, o_cut) * std::pow(2.0, mod));
+                o.filter.setCutoffFrequency(hz);
+                const float tg = (float)std::tan(MathConstants<double>::pi * hz / sr); o.g1 = tg / (1 + tg);
+                o.delayAim = jlimit(2.0f, 16000.0f, (float)sr / hz);
                 float d = jlimit(0.0f, 1.0f, G(g_drive) + o.a * Q(k, o_aX) + o.e * Q(k, o_eX));
                 o.gain = 0.2f + d * d * 30;
                 float dry = 0, wet = 0; // match RMS so distortion keeps the same loudness
                 for (int j = 0; j < 8; ++j) { float t = 0.5f * std::sin((j + 0.5f) * 0.196f), w = std::tanh(o.gain * t); dry += t*t; wet += w*w; }
                 o.comp = std::sqrt(dry / wet);
             }
-            const float in = o.filter.processSample(0, v);
+            float in = 0;
+            const int type = (int)Q(k, o_type);
+            if (type == 0 || type == 2) {   // 6 dB one-pole
+                const float d1 = (v - o.z1) * o.g1, low = d1 + o.z1; o.z1 = low + d1;
+                in = type == 0 ? low : v - low;
+            } else if (type == 5) {   // feedback comb, tuned by cutoff; reso sets feedback
+                o.delay += 0.05f * (o.delayAim - o.delay);
+                const int whole = (int)o.delay; const float r = o.delay - whole, fb = (Q(k, o_res) - 0.5f) / 11.5f * 0.97f;
+                const float y = v + fb * (o.comb[(size_t)((o.cp - whole) & 16383)] * (1 - r) + o.comb[(size_t)((o.cp - whole - 1) & 16383)] * r);
+                o.comb[(size_t)o.cp] = y; o.cp = (o.cp + 1) & 16383;
+                in = y * (1 - 0.6f * fb);
+            } else in = o.filter.processSample(0, v);
             // 2x distortion: polyphase upsample, clip, folded low-pass, keep every other sample
             o.ui = (o.ui + 1) & 31; o.up[o.ui] = 2 * in;
             float a0 = 0, a1 = 0;
@@ -404,7 +423,7 @@ private:
     int cw = 0, dw = 0;
     double chPhase = 0, beat = -1, beatInc = 0;
     enum { o_A, o_D, o_R, o_S, o_aF, o_aX, o_cut, o_det, o_div, o_eA, o_eD, o_eF, o_eX, o_end, o_fm, o_lfo, o_lvl, o_mode, o_oct, o_pitch, o_ratio, o_res, o_start, o_sync, o_type, o_uni, o_wave, o_wt, o_wtA, o_wtC, o_wtE, o_wtL, oCount };
-    enum { g_cc, g_cdep, g_cmix, g_crate, g_cvf, g_dfb, g_dmix, g_drive, g_dtime, g_ext, g_len, g_lim, g_mute, g_on, g_rate, g_route, g_tempo, g_wrap, gCount };
+    enum { g_cc, g_cdep, g_cmix, g_crate, g_cvf, g_dfb, g_dmix, g_drive, g_dtime, g_ext, g_len, g_lim, g_mute, g_on, g_rate, g_route, g_tempo, g_wrap, g_glide, gCount };
     std::atomic<float>* op[2][oCount] {};
     std::atomic<float>* gp[gCount] {};
     float Q(int k, int i) const { return op[k][i]->load(std::memory_order_relaxed); }
@@ -429,6 +448,10 @@ static void grid(Graphics& g, Rectangle<float> r, int cols, int rows) {
     for (int i = 0; i <= rows; ++i) g.fillRect(r.getX(), r.getY() + i * r.getHeight() / rows, r.getWidth(), 1.0f);
 }
 struct Knobs : LookAndFeel_V4 {
+    void drawLinearSlider(Graphics& g, int x, int y, int w, int h, float pos, float lo, float hi, Slider::SliderStyle st, Slider& sl) override {
+        if (!sl.getProperties().contains("note")) { LookAndFeel_V4::drawLinearSlider(g, x, y, w, h, pos, lo, hi, st, sl); return; }
+        g.fillAll(Colours::black);
+    }
     void drawButtonBackground(Graphics& g, Button& b, const Colour& col, bool over, bool down) override {
         if (b.getY() >= 360) { LookAndFeel_V4::drawButtonBackground(g, b, col, over, down); return; }
         const bool in = down || b.getToggleState();
@@ -465,6 +488,8 @@ class Editor : public AudioProcessorEditor, Timer {
     dsp::FFT fft { 11 };
     float level = 0, hold = -60, mags[1024] {};
     int view = 0, lastStep = -2;
+    Component* resKnob[2] {};
+    Label* resLabel[2] {};
     std::array<float, 8> seen[2] {};
     const Sample* seenSample[2] {};
     TextButton tabs[3];
@@ -490,8 +515,10 @@ class Editor : public AudioProcessorEditor, Timer {
             sl->setTextBoxStyle(Slider::TextBoxBelow, false, 56, 15); c = sl;
             sa.add(new APVTS::SliderAttachment(p.s, id, *sl));
             sl->setNumDecimalPlacesToDisplay(2);
+            if (id[0] == 'n') { sl->getProperties().set("note", true); sl->setColour(Slider::textBoxTextColourId, Colours::white); }
         }
         items.add(c); place(*c, r.reduced(1));
+        if (id == "ares" || id == "bres") { const int k = id[0] == 'b'; resKnob[k] = c; resLabel[k] = labels.getLast(); }
     }
     void knob(const String& id, Rectangle<int> r) { add(id, r, p.s.getParameter(id)->getName(20).substring(2)); }
     void envelope(View& v, const String& x, bool amp) {
@@ -525,7 +552,7 @@ public:
         int x = 182;
         for (String id : {"on","mute","wrap","ext"}) { add(id, {x, 42, 78, 34}); x += 80; }
         x = 504;
-        for (String id : {"route","rate","len","tempo","cc","cvf"}) { add(id, {x, 24, 94, 78}, p.s.getParameter(id)->getName(20)); x += 94; }
+        for (String id : {"route","rate","len","tempo","cc","cvf","glide"}) { add(id, {x, 24, 80, 78}, p.s.getParameter(id)->getName(20)); x += 80; }
         for (int i = 0; i < 32; ++i) {
             int cx = 30 + (i % 16) * 65, y = 112 + (i / 16) * 122; String k(i);
             add("n"+k, {cx, y, 63, 40}, String(i+1));
@@ -694,6 +721,13 @@ public:
             if (!std::equal(env.begin(), env.begin() + 6, seen[k].begin())) { ampView[k].repaint(); envView[k].repaint(); }
             if (now != seen[k] || p.sampleFor(k) != seenSample[k]) wave[k].repaint();
             seen[k] = now; seenSample[k] = p.sampleFor(k);
+        }
+        for (int k = 0; k < 2; ++k) {
+            const int type = (int)p.P(k ? "btype" : "atype");
+            const bool used = type != 0 && type != 2;
+            resKnob[k]->setEnabled(used);
+            resKnob[k]->setAlpha(used ? 1.0f : 0.25f); resLabel[k]->setAlpha(used ? 1.0f : 0.25f);
+            resLabel[k]->setText(type == 5 ? "feedback" : "reso", dontSendNotification);
         }
         const int step = p.rec ? p.recPos.load() : p.playing.load();
         if (step != lastStep) { lastStep = step; canvas.repaint(30, 108, 1042, 142); }
