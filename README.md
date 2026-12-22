@@ -26,3 +26,7 @@ Reason does not accept MIDI or CV from plugins, so this routing does not work th
 ## CV voltage (DC-coupled interface only)
 Enable the two CV outputs and route them to interface outputs, never to speakers.
 Pitch (0 V = C2) and Gate; Accent and Filter. Assumes full scale = 10 V, so calibrate for your interface.
+
+## Samples
+"Load sample" takes WAV, AIFF or FLAC (first 30 s, left channel), loops it and treats it as recorded at C2.
+The project stores the file path, not the audio, so keep the file where it is.

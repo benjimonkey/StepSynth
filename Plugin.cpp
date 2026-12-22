@@ -7,6 +7,42 @@ static int noteValue(const String& s) {
     for (int n = 0; n < 128; ++n) if (noteName(n).equalsIgnoreCase(s.trim())) return n;
     return -1;
 }
+static const StringArray instruments { "Saw", "Square", "Pulse", "Organ", "Sine", "Triangle", "Rubber Bass",
+    "Wobble Reso", "Super Saw", "Sub Bass", "Acid Reso", "FM Bass", "Reese Bass", "Loaded Sample" };
+struct Sample { std::vector<float> d; double cycles = 64; };
+
+static std::array<Sample, 13> buildSamples() {
+    std::array<Sample, 13> out;
+    const double tau = MathConstants<double>::twoPi;
+    auto saw = [](double x) { double v = 0, t = x * MathConstants<double>::twoPi; for (int h = 1; h <= 30; ++h) v += std::sin(h*t) / h; return v * 0.6; };
+    for (int w = 0; w < 13; ++w) {
+        auto& d = out[(size_t)w].d; d.resize(32768);
+        for (int i = 0; i < 32768; ++i) {
+            double c = i / 512.0, x = tau * c, m = i / 32768.0, v = 0;   // c = cycles, m = position in loop
+            auto harm = [&](auto amp) { for (int h = 1; h <= 30; ++h) v += amp(h) * std::sin(h*x); };
+            auto reso = [&](double peak, double q) { harm([&](int h) { return (h <= peak ? 1.0 : std::exp(peak - h)) / h + q * std::exp(-std::pow(h - peak, 2.0)); }); };
+            switch (w) {
+                case 0: harm([](int h) { return 1.0/h; }); break;
+                case 1: harm([](int h) { return h % 2 ? 1.0/h : 0.0; }); break;
+                case 2: harm([](int h) { return std::sin(h*0.785)/h; }); break;
+                case 3: harm([](int h) { return h==1||h==2||h==4||h==8 ? 0.5 : 0.0; }); break;
+                case 4: v = std::sin(x); break;
+                case 5: v = std::asin(std::sin(x)) * 0.64; break;
+                case 6: v = std::sin(x + (0.4 + 2.2 * std::pow(0.5 + 0.5*std::cos(tau*m), 3.0)) * std::sin(x)); break;
+                case 7: reso(2 + 14 * (0.5 - 0.5*std::cos(tau*2*m)), 0.5); break;
+                case 8: for (int k = -3; k <= 3; ++k) v += saw(c * (64 + k) / 64.0 + k*k*0.137) * 0.3; break;
+                case 9: v = std::sin(x) + 0.25 * std::sin(2*x); break;
+                case 10: reso(9, 0.8); break;
+                case 11: v = std::sin(x + 2.5 * std::sin(2*x)); break;
+                default: v = 0.6 * (saw(c) + saw(c * 65 / 64.0)); break;
+            }
+            d[(size_t)i] = (float)v;
+        }
+        float top = 0; for (auto f : d) top = jmax(top, std::abs(f));
+        for (auto& f : d) f *= 0.8f / top;
+    }
+    return out;
+}
 static APVTS::ParameterLayout layout() {
     APVTS::ParameterLayout l;
     auto F = [&](String id, String n, float lo, float hi, float d, float skew = 1.0f) {
@@ -22,7 +58,7 @@ static APVTS::ParameterLayout layout() {
     F("fm","AFM depth",0,4,0); F("ratio","AFM ratio",0.5f,8,2);
     for (String o : {"a","b"}) {
         String p = o == "a" ? "AFM " : "AWM ";
-        C(o+"wave",p+"wave",{"Saw","Square","Pulse","Organ"}, o=="a" ? 0 : 1);
+        C(o+"wave",p+"instrument",instruments, o=="a" ? 0 : 6); I(o+"uni",p+"unison",1,7,1); F(o+"det",p+"detune",0,50,12);
         I(o+"oct",p+"octave",-3,3,0); C(o+"type",p+"filter",{"LP","HP","BP"},0);
         F(o+"cut",p+"cutoff",30,16000,600,0.3f); F(o+"res",p+"reso",0.5f,12,3); F(o+"lvl",p+"level",0,1,0.6f);
         F(o+"A",p+"A",0.001f,2,0.003f,0.3f); F(o+"D",p+"D",0.005f,3,0.3f,0.3f); F(o+"S",p+"S",0,1,0.6f); F(o+"R",p+"R",0.005f,3,0.05f,0.3f);
@@ -40,7 +76,7 @@ static APVTS::ParameterLayout layout() {
 }
 
 struct Osc {
-    double phase = 0, mod = 0;
+    double phase[7] { 0, .13, .29, .41, .57, .71, .83 }, mod = 0;
     ADSR amp, env;
     dsp::StateVariableTPTFilter<float> filter;
     float a = 0, e = 0, gain = 1, comp = 1;
@@ -55,16 +91,30 @@ public:
     Proc() : AudioProcessor(BusesProperties().withOutput("Main", AudioChannelSet::stereo(), true)
         .withOutput("CV Pitch-Gate", AudioChannelSet::stereo(), false)
         .withOutput("CV Accent-Filter", AudioChannelSet::stereo(), false)) {
-        for (int w = 0; w < 4; ++w)
-            for (int i = 0; i < 2048; ++i) {
-                float v = 0, x = MathConstants<float>::twoPi * i / 2048.0f;
-                for (int h = 1; h <= 40; ++h) {
-                    float amp = w == 0 ? 1.0f/h : w == 1 ? (h % 2 ? 1.0f/h : 0) : w == 2 ? std::sin(h*0.785f)/h
-                              : (h==1||h==2||h==4||h==8 ? 0.5f : 0);
-                    v += amp * std::sin(h*x);
-                }
-                table[w][i] = v * 0.55f;
-            }
+    }
+    const std::array<Sample, 13> builtIn = buildSamples();
+    std::unique_ptr<Sample> user[2];
+    SpinLock lock;
+    bool locked = false;
+    std::array<std::atomic<float>, 2048> scope {};
+    std::atomic<int> scopePos { 0 };
+
+    const Sample* sampleFor(int k) const {
+        int w = (int)P(k ? "bwave" : "awave");
+        return w < 13 ? &builtIn[(size_t)w] : user[k].get();
+    }
+    bool load(int k, const File& file) {
+        AudioFormatManager fm; fm.registerBasicFormats();
+        std::unique_ptr<AudioFormatReader> r(fm.createReaderFor(file));
+        if (r == nullptr || r->lengthInSamples < 2) return false;
+        int n = (int)jmin((int64)r->lengthInSamples, (int64)(r->sampleRate * 30));
+        AudioBuffer<float> b(1, n); r->read(&b, 0, n, 0, true, false);
+        auto next = std::make_unique<Sample>();
+        next->d.assign(b.getReadPointer(0), b.getReadPointer(0) + n);
+        next->cycles = n / r->sampleRate * 65.406;   // the file is taken to be recorded at C2
+        { const SpinLock::ScopedLockType l(lock); user[k].swap(next); }
+        s.state.setProperty(k ? "fileb" : "filea", file.getFullPathName(), nullptr);
+        return true;
     }
     float P(const String& id) const { return s.getRawParameterValue(id)->load(); }
     void set(const String& id, float v) { auto* p = s.getParameter(id); p->setValueNotifyingHost(p->convertTo0to1(v)); }
@@ -83,6 +133,7 @@ public:
 
     void processBlock(AudioBuffer<float>& buf, MidiBuffer& midi) override {
         ScopedNoDenormals nd;
+        const SpinLock::ScopedTryLockType tl(lock); locked = tl.isLocked();
         MidiBuffer out; buf.clear();
         const int N = buf.getNumSamples();
         double bpm = P("tempo"), ppq = 0; bool host = false;
@@ -113,7 +164,9 @@ public:
             target = MidiMessage::getMidiNoteInHertz(note);
             glide = slide ? 1.0 - std::exp(-1.0 / (0.025 * sr)) : 1.0;
             accent = acc; gate = true;
-            if (!slide) for (auto& o : osc) { o.amp.noteOn(); o.env.noteOn(); }
+            if (!slide) for (int k = 0; k < 2; ++k) {
+                if ((int)P(k ? "bwave" : "awave") == 13) for (auto& ph : osc[k].phase) ph = 0;
+                osc[k].amp.noteOn(); osc[k].env.noteOn(); }
             if (sent != note) {
                 int old = sent;
                 if (!slide && old >= 0) out.addEvent(MidiMessage::noteOff(1, old), i);
@@ -176,7 +229,8 @@ public:
     const String getProgramName(int) override { return {}; }
     void changeProgramName(int, const String&) override {}
     void getStateInformation(MemoryBlock& d) override { if (auto x = s.copyState().createXml()) copyXmlToBinary(*x, d); }
-    void setStateInformation(const void* d, int n) override { if (auto x = getXmlFromBinary(d, n)) s.replaceState(ValueTree::fromXml(*x)); }
+    void setStateInformation(const void* d, int n) override { if (auto x = getXmlFromBinary(d, n)) { s.replaceState(ValueTree::fromXml(*x));
+        for (int k = 0; k < 2; ++k) { File f(s.state.getProperty(k ? "fileb" : "filea").toString()); if (f.existsAsFile()) load(k, f); } } }
 
 private:
     void record(int n) {
@@ -193,9 +247,20 @@ private:
             o.a = o.amp.getNextSample(); o.e = o.env.getNextSample();
             double inc = freq * std::pow(2.0, (int)P(x+"oct")) / sr, fm = 0;
             if (k == 0) { o.mod += inc * P("ratio"); o.mod -= std::floor(o.mod); fm = P("fm") * std::sin(MathConstants<double>::twoPi * o.mod) / 6.28; }
-            o.phase += inc; o.phase -= std::floor(o.phase);
-            double ph = o.phase + fm; ph -= std::floor(ph);
-            float v = table[(int)P(x+"wave")][(int)(ph * 2048) & 2047];
+            float v = 0;
+            const int w = (int)P(x+"wave");
+            const Sample* smp = w < 13 ? &builtIn[(size_t)w] : locked ? user[k].get() : nullptr;
+            if (smp != nullptr) {
+                const int voices = (int)P(x+"uni"), size = (int)smp->d.size();
+                for (int u = 0; u < voices; ++u) {
+                    double cents = voices > 1 ? (2.0 * u / (voices - 1) - 1) * P(x+"det") : 0.0;
+                    o.phase[u] = std::fmod(o.phase[u] + inc * std::pow(2.0, cents / 1200), smp->cycles);
+                    double ph = o.phase[u] + fm; ph -= std::floor(ph / smp->cycles) * smp->cycles;
+                    double at = ph / smp->cycles * size; int a = (int)at % size;
+                    v += smp->d[(size_t)a] + (float)(at - std::floor(at)) * (smp->d[(size_t)((a+1) % size)] - smp->d[(size_t)a]);
+                }
+                v /= std::sqrt((float)voices);
+            }
             if ((i & 15) == 0) {
                 double mod = 5 * (o.a * P(x+"aF") + o.e * P(x+"eF")) + cv / 5 * P("cvf") + (accent ? 1.5 * o.e : 0);
                 o.filter.setCutoffFrequency((float)jlimit(20.0, sr * 0.45, P(x+"cut") * std::pow(2.0, mod)));
@@ -212,6 +277,7 @@ private:
         peak = jmax(std::abs(mix), peak * (float)std::exp(-1.0 / (0.1 * sr)));
         if (peak > 0.9f) mix *= 0.9f / peak;
         if (P("mute") < 0.5f) for (int c = 0; c < 2; ++c) buf.setSample(c, i, mix * P("lim"));
+        const int sp = scopePos; scope[(size_t)sp] = P("mute") < 0.5f ? mix * P("lim") : 0.0f; scopePos = (sp + 1) & 2047;
         const float volts[] = { (float)std::log2(freq / 65.406) / 10, gate ? 0.5f : 0, gate && accent ? 0.5f : 0, cv / 10 };
         for (int b = 1; b < 3; ++b)
             if (getBus(false, b)->isEnabled()) {
@@ -220,73 +286,189 @@ private:
             }
     }
     Osc osc[2];
-    float table[4][2048], cv = 0, peak = 0;
+    float cv = 0, peak = 0;
     double sr = 44100, freq = 65.4, target = 65.4, glide = 1, free = 0;
     bool held[128] {}, gate = false, accent = false, slidePending = false, wasRunning = false;
     int key = 0, sent = -1, live = -1;
     int64 last = -1000000;
 };
 
+struct View : Component {
+    std::function<void(Graphics&, Rectangle<float>)> draw;
+    void paint(Graphics& g) override { if (draw) draw(g, getLocalBounds().toFloat()); }
+};
+struct Knobs : LookAndFeel_V4 {
+    void drawRotarySlider(Graphics& g, int x, int y, int w, int h, float pos, float a0, float a1, Slider&) override {
+        auto c = Rectangle<int>(x, y, w, h).toFloat().getCentre(); float r = jmin(w, h) * 0.5f - 4, a = a0 + pos * (a1 - a0);
+        Path arc; arc.addCentredArc(c.x, c.y, r + 2, r + 2, 0, a0, a, true);
+        g.setColour(Colour(0xffff9a2e)); g.strokePath(arc, PathStrokeType(2.5f));
+        g.setGradientFill(ColourGradient(Colour(0xffe4e7e9), c.x, c.y - r, Colour(0xff4a5055), c.x, c.y + r, false));
+        g.fillEllipse(c.x - r, c.y - r, 2*r, 2*r);
+        g.setColour(Colours::black); g.drawLine({ c, c.getPointOnCircumference(r - 1, a) }, 2.5f);
+    }
+};
+static void screen(Graphics& g, Rectangle<float> r, const String& title) {
+    g.setColour(Colour(0xff07140f)); g.fillRoundedRectangle(r, 4);
+    g.setColour(Colour(0xff8fb3a3)); g.setFont(FontOptions(11.0f)); g.drawText(title, r.reduced(5, 2), Justification::topLeft);
+}
+
 class Editor : public AudioProcessorEditor, Timer {
     Proc& p;
+    Knobs lf;
+    View canvas, wave[2], ampView[2], envView[2], vu, spectrum;
     OwnedArray<Component> items; OwnedArray<Label> labels;
     OwnedArray<APVTS::SliderAttachment> sa; OwnedArray<APVTS::ButtonAttachment> ba; OwnedArray<APVTS::ComboBoxAttachment> ca;
-    TextButton rec { "STEP REC" }, rest { "REST" };
+    TextButton rec { "STEP REC" }, rest { "REST" }, loadA { "Load sample..." }, loadB { "Load sample..." };
+    std::unique_ptr<FileChooser> chooser;
+    dsp::FFT fft { 11 };
+    float level = 0;
+    void place(Component& c, Rectangle<int> r) { canvas.addAndMakeVisible(c); c.setBounds(r); }
     void add(const String& id, Rectangle<int> r, const String& title = {}) {
         auto* param = p.s.getParameter(id);
         if (title.isNotEmpty()) {
-            auto* l = labels.add(new Label({}, title)); addAndMakeVisible(l);
-            l->setBounds(r.removeFromTop(16)); l->setJustificationType(Justification::centred); l->setFont(FontOptions(12.0f));
+            auto* l = labels.add(new Label({}, title)); place(*l, r.removeFromTop(16));
+            l->setJustificationType(Justification::centred); l->setFont(FontOptions(12.0f));
         }
         Component* c;
         if (auto* ch = dynamic_cast<AudioParameterChoice*>(param); ch && id != "route") {
             auto* box = new ComboBox(); box->addItemList(ch->choices, 1); c = box;
-            ca.add(new APVTS::ComboBoxAttachment(p.s, id, *box)); r = r.withSizeKeepingCentre(r.getWidth() - 4, 24);
+            ca.add(new APVTS::ComboBoxAttachment(p.s, id, *box)); r = r.withSizeKeepingCentre(r.getWidth(), 24);
         } else if (dynamic_cast<AudioParameterBool*>(param)) {
             auto* b = new TextButton(id[0] == 's' ? "SLD" : id[0] == 'a' && id.length() < 4 ? "ACC" : param->getName(20));
             b->setClickingTogglesState(true); b->setColour(TextButton::buttonOnColourId, Colour(0xffd4512c)); c = b;
             ba.add(new APVTS::ButtonAttachment(p.s, id, *b));
         } else {
-            auto* sl = new Slider(id[0] == 'n' ? Slider::LinearBar : id[0] == 'c' && id != "cc" && id != "cvf" ? Slider::LinearBar
-                                  : Slider::RotaryHorizontalVerticalDrag, Slider::TextBoxBelow);
+            const bool bar = id[0] == 'n' || (id[0] == 'c' && id != "cc" && id != "cvf");
+            auto* sl = new Slider(bar ? Slider::LinearBar : Slider::RotaryHorizontalVerticalDrag, Slider::TextBoxBelow);
             sl->setTextBoxStyle(Slider::TextBoxBelow, false, 56, 15); c = sl;
             sa.add(new APVTS::SliderAttachment(p.s, id, *sl));
             sl->setNumDecimalPlacesToDisplay(2);
         }
-        items.add(c); addAndMakeVisible(c); c->setBounds(r.reduced(1));
+        items.add(c); place(*c, r.reduced(1));
+    }
+    void knob(const String& id, Rectangle<int> r) { add(id, r, p.s.getParameter(id)->getName(20).replace("AFM ", "").replace("AWM ", "")); }
+    void envelope(View& v, const String& x, bool amp) {
+        v.draw = [this, x, amp](Graphics& g, Rectangle<float> r) {
+            screen(g, r, amp ? "Amp ADSR" : "Mod ENV");
+            auto a = r.reduced(6); a.removeFromTop(12);
+            float A = p.P(x + (amp ? "A" : "eA")), D = p.P(x + (amp ? "D" : "eD")), S = amp ? p.P(x+"S") : 0.0f, R = amp ? p.P(x+"R") : 0.0f;
+            auto t = [&](float sec) { return std::sqrt(sec) * a.getWidth() / 6.0f; };  // square-root time axis
+            Path path; float px = a.getX(), y = a.getBottom() - S * a.getHeight();
+            path.startNewSubPath(px, a.getBottom()); path.lineTo(px += t(A), a.getY()); path.lineTo(px += t(D), y);
+            if (amp) { path.lineTo(px += a.getWidth() * 0.15f, y); path.lineTo(px + t(R), a.getBottom()); }
+            g.setColour(Colour(0xff55f0a0)); g.strokePath(path, PathStrokeType(2));
+        };
+    }
+    void choose(int k) {
+        chooser = std::make_unique<FileChooser>("Load a sample (recorded at C2)", File(), "*.wav;*.aif;*.aiff;*.flac");
+        chooser->launchAsync(FileBrowserComponent::openMode | FileBrowserComponent::canSelectFiles, [this, k](const FileChooser& fc) {
+            if (p.load(k, fc.getResult())) p.set(k ? "bwave" : "awave", 13); });
     }
 public:
     Editor(Proc& pr) : AudioProcessorEditor(pr), p(pr) {
-        addAndMakeVisible(rec); addAndMakeVisible(rest);
-        rec.setBounds(8, 20, 90, 34); rest.setBounds(102, 20, 60, 34);
+        canvas.setLookAndFeel(&lf); addAndMakeVisible(canvas); canvas.setBounds(0, 0, 1100, 880);
+        place(rec, {14, 22, 90, 34}); place(rest, {108, 22, 60, 34});
         rec.onClick = [this] { if (p.rec) p.rec = false; else { p.set("on", 0); p.recPos = 0; p.rest = false; p.rec = true; } };
         rest.onClick = [this] { if (p.rec) p.rest = true; };
-        int x = 170;
-        for (String id : {"on","mute","wrap","ext"}) { add(id, {x, 20, 80, 34}); x += 82; }
-        for (String id : {"route","rate","len","tempo","cc","cvf"}) { add(id, {x, 4, 82, 76}, p.s.getParameter(id)->getName(20)); x += 83; }
+        int x = 180;
+        for (String id : {"on","mute","wrap","ext"}) { add(id, {x, 22, 86, 34}); x += 90; }
+        for (String id : {"route","rate","len","tempo","cc","cvf"}) { add(id, {x, 4, 90, 78}, p.s.getParameter(id)->getName(20)); x += 92; }
         for (int i = 0; i < 32; ++i) {
-            int cx = 8 + (i % 16) * 62, y = 88 + (i / 16) * 122; String k(i);
-            add("n"+k, {cx, y, 60, 40}, String(i+1));
-            add("s"+k, {cx, y+42, 60, 24}); add("a"+k, {cx, y+68, 60, 24}); add("c"+k, {cx, y+94, 60, 20});
+            int cx = 14 + (i % 16) * 67, y = 88 + (i / 16) * 122; String k(i);
+            add("n"+k, {cx, y, 65, 40}, String(i+1));
+            add("s"+k, {cx, y+42, 65, 24}); add("a"+k, {cx, y+68, 65, 24}); add("c"+k, {cx, y+94, 65, 20});
         }
-        const StringArray rows[] = {
-            {"awave","aoct","atype","acut","ares","alvl","aA","aD","aS","aR","aeA","aeD","aaF","aaX","aeF","aeX"},
-            {"bwave","boct","btype","bcut","bres","blvl","bA","bD","bS","bR","beA","beD","baF","baX","beF","beX"},
-            {"fm","ratio","drive","lim"} };
-        for (int r = 0; r < 3; ++r)
-            for (int i = 0; i < rows[r].size(); ++i)
-                add(rows[r][i], {8 + i * 62, 340 + r * 100, 62, 94}, p.s.getParameter(rows[r][i])->getName(20).replace("AFM ", "A ").replace("AWM ", "W "));
-        setSize(1008, 640); startTimerHz(30);
+        for (int k = 0; k < 2; ++k) {
+            const String o = k ? "b" : "a"; const int y = 362 + k * 184;
+            add(o+"wave", {34, y, 204, 26});
+            place(k ? loadB : loadA, {34, y + 30, 204, 24});
+            place(wave[k], {34, y + 58, 204, 104});
+            StringArray top { "oct","type","cut","res","lvl","uni","det" }, low { "A","D","S","R","eA","eD","aF","aX","eF","eX" };
+            for (int i = 0; i < top.size(); ++i) knob(o + top[i], {248 + i * 60, y, 60, 80});
+            for (int i = 0; i < low.size(); ++i) knob(o + low[i], {248 + i * 60, y + 84, 60, 80});
+            if (k == 0) { knob("fm", {668, y, 60, 80}); knob("ratio", {728, y, 60, 80}); }
+            place(ampView[k], {856, y, 214, 79}); envelope(ampView[k], o, true);
+            place(envView[k], {856, y + 83, 214, 79}); envelope(envView[k], o, false);
+            wave[k].draw = [this, k](Graphics& g, Rectangle<float> r) {
+                const int w = (int)p.P(k ? "bwave" : "awave");
+                const bool whole = w == 13 || (w >= 6 && w <= 8) || w == 12;
+                screen(g, r, instruments[w] + (whole ? " (whole loop)" : " (4 cycles)"));
+                const SpinLock::ScopedTryLockType tl(p.lock);
+                const Sample* s = tl.isLocked() ? p.sampleFor(k) : nullptr;
+                if (s == nullptr) return;
+                const int n = whole ? (int)s->d.size() : 2048, width = (int)r.getWidth() - 8;
+                g.setColour(Colour(0xff55f0a0));
+                for (int px = 0; px < width; ++px) {
+                    int from = (int)((int64)px * n / width), to = jmax(from + 2, (int)((int64)(px+1) * n / width));
+                    auto range = FloatVectorOperations::findMinAndMax(s->d.data() + from, jmin(to, (int)s->d.size()) - from);
+                    g.drawVerticalLine(px + 4, r.getCentreY() + 6 - range.getEnd() * 38, r.getCentreY() + 7 - range.getStart() * 38);
+                }
+            };
+        }
+        loadA.onClick = [this] { choose(0); }; loadB.onClick = [this] { choose(1); };
+        knob("drive", {40, 756, 90, 100}); knob("lim", {134, 756, 90, 100});
+        place(vu, {240, 752, 240, 112}); place(spectrum, {494, 752, 576, 112});
+        vu.draw = [this](Graphics& g, Rectangle<float> r) {
+            g.setColour(Colour(0xfff2e6c4)); g.fillRoundedRectangle(r, 6);
+            Point<float> c(r.getCentreX(), r.getBottom() - 12);
+            auto angle = [](float db) { return jmap(jlimit(-20.0f, 3.0f, db), -20.0f, 3.0f, -0.85f, 0.85f); };
+            g.setFont(FontOptions(11.0f));
+            for (int db : { -20, -10, -7, -5, -3, 0, 3 }) {
+                auto at = c.getPointOnCircumference(82, angle((float)db));
+                g.setColour(db > 0 ? Colours::red : Colours::black); g.drawText(String(db), Rectangle<float>(24, 12).withCentre(at), Justification::centred);
+            }
+            g.setColour(Colours::black); g.drawText("VU", r.reduced(6), Justification::bottomLeft);
+            g.drawLine({ c, c.getPointOnCircumference(72, angle(level)) }, 2);
+        };
+        spectrum.draw = [this](Graphics& g, Rectangle<float> r) {
+            screen(g, r, "Output spectrum, 30 Hz to 20 kHz");
+            float d[4096] {}; const int start = p.scopePos;
+            for (int i = 0; i < 2048; ++i) d[i] = p.scope[(size_t)((start + i) & 2047)] * (0.5f - 0.5f * std::cos(i * MathConstants<float>::twoPi / 2047));
+            fft.performFrequencyOnlyForwardTransform(d);
+            const double sr = jmax(8000.0, p.getSampleRate());
+            g.setColour(Colour(0xff55f0a0));
+            for (int px = 0; px < (int)r.getWidth() - 8; px += 3) {
+                double f = 30 * std::pow(20000.0 / 30, px / (r.getWidth() - 8.0));
+                float db = Decibels::gainToDecibels(d[jmin(1023, (int)(f * 2048 / sr))] / 512.0f, -84.0f);
+                float h = jmax(0.0f, (db + 84) / 84) * (r.getHeight() - 20);
+                g.fillRect(px + 4.0f, r.getBottom() - 4 - h, 2.0f, h);
+            }
+        };
+        canvas.draw = [this](Graphics& g, Rectangle<float>) {
+            g.fillAll(Colour(0xff1b1d20));
+            auto unit = [&](int y, int h, const String& name, Colour face) {
+                Rectangle<float> r(4, (float)y, 1092, (float)h);
+                g.setGradientFill(ColourGradient(face.brighter(0.25f), 0, r.getY(), face.darker(0.4f), 0, r.getBottom(), false));
+                g.fillRoundedRectangle(r, 5);
+                for (float x : { 6.0f, 1076.0f }) {
+                    g.setColour(Colour(0xff8d9399)); g.fillRect(x, r.getY() + 2, 18.0f, r.getHeight() - 4);
+                    for (float sy : { r.getY() + 8, r.getBottom() - 18 }) {
+                        g.setColour(Colour(0xff33373b)); g.fillEllipse(x + 4, sy, 10, 10);
+                        g.setColour(Colours::white); g.drawLine(x + 6, sy + 5, x + 12, sy + 5);
+                    }
+                }
+                g.setColour(Colours::white); g.setFont(FontOptions(14.0f, Font::bold));
+                g.drawText(name, 34, y + 3, 500, 16, Justification::centredLeft);
+            };
+            unit(342, 184, "Synth rack: AFM oscillator", Colour(0xff31465a));
+            unit(528, 184, "Synth rack: AWM oscillator", Colour(0xff4a3b52));
+            unit(730, 146, "Effects rack: distortion and limiter", Colour(0xff5a3a2a));
+            int k = p.rec ? p.recPos.load() : p.playing.load();
+            if (k >= 0) { g.setColour(Colour(0xffe8b33c)); g.fillRect(14 + (k % 16) * 67, 86 + (k / 16) * 122, 65, 18); }
+        };
+        setResizable(true, true); setResizeLimits(770, 616, 1650, 1320);
+        getConstrainer()->setFixedAspectRatio(1.25);
+        setSize(990, 792); startTimerHz(30);
     }
+    ~Editor() override { canvas.setLookAndFeel(nullptr); }
+    void resized() override { canvas.setTransform(AffineTransform::scale(getWidth() / 1100.0f)); }
     void timerCallback() override {
         rec.setButtonText(p.rec ? "REC " + String(p.recPos + 1) : String("STEP REC"));
         rec.setColour(TextButton::buttonColourId, p.rec ? Colours::red : Colours::darkred);
-        repaint(0, 84, getWidth(), 250);
-    }
-    void paint(Graphics& g) override {
-        g.fillAll(Colour(0xff26333a));
-        int k = p.rec ? p.recPos.load() : p.playing.load();
-        if (k >= 0) { g.setColour(Colour(0xffe8b33c)); g.fillRect(8 + (k % 16) * 62, 86 + (k / 16) * 122, 60, 18); }
+        float sum = 0; for (auto& v : p.scope) sum += v.load() * v.load();
+        float db = Decibels::gainToDecibels(std::sqrt(sum / 2048), -60.0f) + 18;   // 0 VU = -18 dBFS
+        level += 0.25f * (db - level);
+        canvas.repaint();
     }
 };
 AudioProcessorEditor* Proc::createEditor() { return new Editor(*this); }
