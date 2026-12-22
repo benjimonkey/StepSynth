@@ -35,3 +35,9 @@ The project stores the file path, not the audio, so keep the file where it is.
 Either oscillator can be Wavetable or AFM (phase modulation of the chosen table). Each table has 32 frames; WT pos
 picks one, modulated by ADSR, mod ENV, LFO and step CV. A loaded file whose length is a multiple of 2048 samples
 (Serum-style) is read as a wavetable; other files play as samples, with WT pos moving the start point.
+
+## Version 4
+Chorus and tempo-synced delay. LFO sync from 4/1 to 1/32 (turn "sync" on; the Hz knob is then ignored).
+Pitch knob works on every sound. Start and end apply to loaded samples, not wavetables.
+Loaded samples have their root pitch detected and are retuned to play in key. Noisy or chordal material may
+not be detected (it is then treated as C2); octave errors can be corrected with the Pitch knob.
