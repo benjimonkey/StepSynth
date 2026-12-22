@@ -1,2 +1,28 @@
-# StepSynth
-StepSynth
+# StepSeq 303 (VST3)
+
+## Build without a compiler
+1. Create a GitHub repository and upload everything here, including the hidden `.github` folder.
+2. Open Actions > build > Run workflow. Download the artifact for your system.
+3. Unzip and copy `StepSeq 303.vst3` to
+   Windows: `C:\Program Files\Common Files\VST3`   Mac: `/Library/Audio/Plug-Ins/VST3`
+   Mac, unsigned build: `xattr -cr "/Library/Audio/Plug-Ins/VST3/StepSeq 303.vst3"`
+4. Rescan plugins in Ableton or Reason.
+
+Local build: `cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --config Release`
+
+## Use
+- STEP REC, then play as many notes as "Steps" (default 16). REST enters a rest. Playback starts itself.
+- The lowest held key transposes (sequence is read as being in C). "Keep octave" on: Bb3 + D = C3, off: C4.
+- Note fields: drag, or double-click and type (C2, A#2, rest). C4 = middle C.
+- Follows the DAW transport; runs on "Free BPM" when stopped.
+
+## Serum / external synths (Ableton)
+On Serum's MIDI track set "MIDI From" to the StepSeq track, choose StepSeq 303 below it, Monitor = In.
+Sends notes, accent as velocity, slide as overlapping notes + CC65, step CV as CC74 (selectable).
+Use mono/legato in Serum for slides.
+
+Reason does not accept MIDI or CV from plugins, so this routing does not work there.
+
+## CV voltage (DC-coupled interface only)
+Enable the two CV outputs and route them to interface outputs, never to speakers.
+Pitch (0 V = C2) and Gate; Accent and Filter. Assumes full scale = 10 V, so calibrate for your interface.
