@@ -41,3 +41,7 @@ Chorus and tempo-synced delay. LFO sync from 4/1 to 1/32 (turn "sync" on; the Hz
 Pitch knob works on every sound. Start and end apply to loaded samples, not wavetables.
 Loaded samples have their root pitch detected and are retuned to play in key. Noisy or chordal material may
 not be detected (it is then treated as C2); octave errors can be corrected with the Pitch knob.
+
+## Version 8
+LP24/HP24, stereo VU, stereo width, waterfall removed. Four patterns, each with its own notes, slides, accents,
+CV and step count, saved with the project. Pattern is automatable. Projects from earlier versions load into pattern 1.
