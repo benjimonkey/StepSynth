@@ -45,3 +45,8 @@ not be detected (it is then treated as C2); octave errors can be corrected with 
 ## Version 8
 LP24/HP24, stereo VU, stereo width, waterfall removed. Four patterns, each with its own notes, slides, accents,
 CV and step count, saved with the project. Pattern is automatable. Projects from earlier versions load into pattern 1.
+
+## Version 9: key and scale
+Set Key and Scale. "Start note" rewrites the current pattern to begin on the chosen note; with a scale on, notes move
+by scale steps and only notes in the scale can be chosen. A held key transposes during playback, measured from Key,
+and stays in the scale. With a scale on, out-of-scale notes are played as the scale note below.

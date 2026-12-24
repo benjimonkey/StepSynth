@@ -82,6 +82,19 @@ static std::array<Sample, 14> buildSamples() {
     return out;
 }
 static String patKey(const String& base, int pat) { return pat ? base + "_" + String(pat) : base; }
+// Moves note n by the distance from -> to. With a scale selected, distance is counted in scale steps.
+static int scaleShift(int n, int from, int to, int root, int scale) {
+    if (scale == 0) return n + to - from;
+    static const int masks[] { 0, 0xAB5, 0x5AD, 0x9AD, 0x6AD, 0x5AB, 0x6B5, 0x295, 0x4A9, 0x4E9 };
+    auto in = [&](int x) { return ((masks[scale] >> (((x - root) % 12 + 12) % 12)) & 1) != 0; };
+    auto snap = [&](int x) { while (!in(x)) --x; return x; };
+    const int a = snap(from), b = snap(to); int steps = 0, r = snap(n);
+    for (int x = a; x < b;) if (in(++x)) ++steps;
+    for (int x = a; x > b;) if (in(--x)) --steps;
+    while (steps > 0) if (in(++r)) --steps;
+    while (steps < 0) if (in(--r)) ++steps;
+    return r;
+}
 static APVTS::ParameterLayout layout() {
     APVTS::ParameterLayout l;
     auto F = [&](String id, String n, float lo, float hi, float d, float skew = 1.0f) {
@@ -93,7 +106,9 @@ static APVTS::ParameterLayout layout() {
     C("rate","Step rate",{"1/16","1/8","1/4","1/2","1","1/16T","1/8T","1/4T","1/2T"},0);
     C("route","Route",{"Osc A","Both","Osc B"},1);
     I("len","Steps",1,32,16); I("cc","Filter CC",0,119,74);
-    F("tempo","Free BPM",40,240,120); F("cvf","CV>Filter",0,4,1); F("glide","Slide amt",2,250,25,0.5f); C("pat","Pattern",{"1","2","3","4"},0); F("width","Width",0,1,0); F("drive","Distortion",0,1,0); F("lim","Output",0,1,0.8f);
+    F("tempo","Free BPM",40,240,120); F("cvf","CV>Filter",0,4,1); F("glide","Slide amt",2,250,25,0.5f); C("pat","Pattern",{"1","2","3","4"},0); F("width","Width",0,1,0);
+    C("root","Key",{"C","C#","D","D#","E","F","F#","G","G#","A","A#","B"},0);
+    C("scale","Scale",{"Off (chromatic)","Major","Minor","Harmonic minor","Dorian","Phrygian","Mixolydian","Major pentatonic","Minor pentatonic","Blues"},0); F("drive","Distortion",0,1,0); F("lim","Output",0,1,0.8f);
     F("crate","Chorus rate",0.05f,5,0.8f,0.5f); F("cdep","Chorus depth",0,1,0.5f); F("cmix","Chorus mix",0,1,0);
     C("dtime","Delay time",{"1/16","1/8","1/8D","1/4","1/4D","1/2"},2); F("dfb","Delay feedback",0,0.9f,0.35f); F("dmix","Delay mix",0,1,0);
     
@@ -148,7 +163,7 @@ public:
         .withOutput("CV Pitch-Gate", AudioChannelSet::stereo(), false)
         .withOutput("CV Accent-Filter", AudioChannelSet::stereo(), false)) {
         const char* on_[] { "A", "D", "R", "S", "aF", "aX", "cut", "det", "div", "eA", "eD", "eF", "eX", "end", "fm", "lfo", "lvl", "mode", "oct", "pitch", "ratio", "res", "start", "sync", "type", "uni", "wave", "wt", "wtA", "wtC", "wtE", "wtL", "sub" };
-        const char* gn_[] { "cc", "cdep", "cmix", "crate", "cvf", "dfb", "dmix", "drive", "dtime", "ext", "len", "lim", "mute", "on", "rate", "route", "tempo", "wrap", "glide", "follow", "pat", "width" };
+        const char* gn_[] { "cc", "cdep", "cmix", "crate", "cvf", "dfb", "dmix", "drive", "dtime", "ext", "len", "lim", "mute", "on", "rate", "route", "tempo", "wrap", "glide", "follow", "pat", "width", "root", "scale" };
         for (int i = 0; i < oCount; ++i) for (int k = 0; k < 2; ++k) op[k][i] = s.getRawParameterValue(String(k ? "b" : "a") + on_[i]);
         for (int i = 0; i < gCount; ++i) gp[i] = s.getRawParameterValue(gn_[i]);
         double sum = 0;   // 63-tap low-pass used on both sides of the 2x distortion
@@ -277,7 +292,9 @@ public:
                     send(MidiMessage::controllerEvent(1, (int)G(g_cc), roundToInt(cv / 5 * 127)), i);
                     if (n < 0) off(i);
                     else {
-                        n = G(g_wrap) > 0.5f ? n - n % 12 + (n % 12 + key) % 12 : n + key;
+                        const int root = (int)G(g_root), to = key < 0 ? root : root + (key - root + 12) % 12;
+                        const int moved = scaleShift(n, root, to, root, (int)G(g_scale));
+                        n = G(g_wrap) > 0.5f ? n - n % 12 + ((moved % 12) + 12) % 12 : moved;
                         bool slide = slidePending && gate;
                         send(MidiMessage::controllerEvent(1, 5, roundToInt(G(g_glide) / 250 * 127)), i);
                         send(MidiMessage::controllerEvent(1, 65, slide ? 127 : 0), i);
@@ -313,7 +330,7 @@ private:
     void record(int n) {
         int p = recPos;
         const int pat = (int)G(g_pat); set(patKey("n"+String(p), pat), (float)n);
-        if (++p >= (int)P(patKey("len", pat))) { rec = false; key = 0; set("on", 1); }
+        if (++p >= (int)P(patKey("len", pat))) { rec = false; key = -1; set("on", 1); }
         recPos = p;
     }
     void render(AudioBuffer<float>& buf, int i) {
@@ -441,7 +458,7 @@ private:
     float lowMid = 0;
     double chPhase = 0, beat = -1, beatInc = 0;
     enum { o_A, o_D, o_R, o_S, o_aF, o_aX, o_cut, o_det, o_div, o_eA, o_eD, o_eF, o_eX, o_end, o_fm, o_lfo, o_lvl, o_mode, o_oct, o_pitch, o_ratio, o_res, o_start, o_sync, o_type, o_uni, o_wave, o_wt, o_wtA, o_wtC, o_wtE, o_wtL, o_sub, oCount };
-    enum { g_cc, g_cdep, g_cmix, g_crate, g_cvf, g_dfb, g_dmix, g_drive, g_dtime, g_ext, g_len, g_lim, g_mute, g_on, g_rate, g_route, g_tempo, g_wrap, g_glide, g_follow, g_pat, g_width, gCount };
+    enum { g_cc, g_cdep, g_cmix, g_crate, g_cvf, g_dfb, g_dmix, g_drive, g_dtime, g_ext, g_len, g_lim, g_mute, g_on, g_rate, g_route, g_tempo, g_wrap, g_glide, g_follow, g_pat, g_width, g_root, g_scale, gCount };
     std::atomic<float>* op[2][oCount] {};
     std::atomic<float>* gp[gCount] {};
     float Q(int k, int i) const { return op[k][i]->load(std::memory_order_relaxed); }
@@ -452,7 +469,7 @@ private:
     float cv = 0, peak = 0;
     double sr = 44100, freq = 65.4, target = 65.4, glide = 1, free = 0;
     bool held[128] {}, gate = false, accent = false, slidePending = false, wasRunning = false;
-    int key = 0, sent = -1, live = -1;
+    int key = -1, sent = -1, live = -1;
     int64 last = -1000000;
 };
 
@@ -507,6 +524,21 @@ class Editor : public AudioProcessorEditor, Timer {
     float level[2] {}, hold[2] { -60, -60 }, mags[1024] {};
     int view = 0, lastStep = -2, shown = -1;
     TextButton patButton[4];
+    ComboBox startBox;
+    int firstNote() const {
+        const int pat = (int)p.P("pat");
+        for (int i = 0; i < 32; ++i) { const int v = (int)p.P(patKey("n" + String(i), pat)); if (v >= 0) return v; }
+        return -1;
+    }
+    void restart(int pitchClass) {
+        const int first = firstNote(), pat = (int)p.P("pat"), root = (int)p.P("root"), scale = (int)p.P("scale");
+        if (first < 0 || pitchClass < 0) return;
+        int delta = (pitchClass - first % 12 + 12) % 12; if (delta > 6) delta -= 12;
+        for (int i = 0; i < 32; ++i) {
+            const String id = patKey("n" + String(i), pat); const int v = (int)p.P(id);
+            if (v >= 0) p.set(id, (float)jlimit(0, 127, scaleShift(v, first, first + delta, root, scale)));
+        }
+    }
     Array<Component*> patParts[4];
     void showPattern(int now) {
         if (now == shown) return;
@@ -593,6 +625,10 @@ public:
             place(patButton[i], {182 + i * 92, 4, 90, 20});
         }
         showPattern((int)p.P("pat"));
+        add("root", {598, 4, 70, 20}); add("scale", {716, 4, 154, 20});
+        for (int i = 0; i < 12; ++i) startBox.addItem(MidiMessage::getMidiNoteName(i, true, false, 4), i + 1);
+        startBox.onChange = [this] { restart(startBox.getSelectedId() - 1); };
+        place(startBox, {944, 3, 90, 22});
         for (int k = 0; k < 2; ++k) {
             const String o = k ? "b" : "a"; const int y = 362 + k * 200;
             add(o+"mode", {30, y+22, 194, 26}); add(o+"wave", {30, y+48, 194, 26});
@@ -723,6 +759,10 @@ public:
             unit(362, 196, "Synth rack: oscillator A", Colour(0xff31465a));
             unit(562, 196, "Synth rack: oscillator B", Colour(0xff4a3b52));
             unit(762, 268, "Effects rack", Colour(0xff5a3a2a));
+            g.setColour(Colours::white); g.setFont(FontOptions(13.0f));
+            g.drawText("Key", 562, 4, 34, 20, Justification::centredRight);
+            g.drawText("Scale", 672, 4, 42, 20, Justification::centredRight);
+            g.drawText("Start note", 874, 4, 68, 20, Justification::centredRight);
             int k = p.rec ? p.recPos.load() : p.playing.load();
             if (k >= 0) { g.setColour(Colour(0xffe8b33c)); g.fillRect(30 + (k % 16) * 65, 110 + (k / 16) * 122, 63, 18); }
         };
@@ -736,6 +776,11 @@ public:
         rec.setButtonText(p.rec ? "REC " + String(p.recPos + 1) : String("STEP REC"));
         rec.setColour(TextButton::buttonColourId, p.rec ? Colours::red : Colours::darkred);
         showPattern((int)p.P("pat"));
+        if (!startBox.isPopupActive()) {
+            const int first = firstNote(), root = (int)p.P("root"), scale = (int)p.P("scale");
+            for (int i = 0; i < 12; ++i) startBox.setItemEnabled(i + 1, scale == 0 || scaleShift(60 + i, 0, 0, root, scale) == 60 + i);
+            startBox.setSelectedId(first < 0 ? 0 : first % 12 + 1, dontSendNotification);
+        }
         float sum[2] {}, d[4096] {}; const int start = p.scopePos;
         for (int i = 0; i < 2048; ++i) {
             const auto n = (size_t)((start + i) & 2047);
